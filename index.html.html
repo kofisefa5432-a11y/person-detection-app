@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Person Detection App (YOLO26n)</title>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<style>
+  :root { --bg:#0f1115; --card:#1a1d24; --text:#e8eaed; --muted:#9aa0a6; --accent:#4cc9f0; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Arial, sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width: 900px; margin: 0 auto; padding: 24px 16px; }
+  h1 { font-size: 1.5rem; margin: 0 0 4px; }
+  p.sub { color:var(--muted); margin: 0 0 20px; }
+  .card { background:var(--card); border-radius:12px; padding:16px; margin-bottom:16px; }
+  .controls { display:flex; flex-wrap:wrap; gap:12px; align-items:center; }
+  button, label.btn { background:var(--accent); color:#001018; border:0; border-radius:8px; padding:10px 16px; font-weight:bold; cursor:pointer; font-size:0.95rem; }
+  button.stop { background:#ff6b6b; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  input[type=file] { display:none; }
+  .slider { display:flex; align-items:center; gap:8px; color:var(--muted); }
+  #stage { position:relative; width:100%; background:#000; border-radius:12px; overflow:hidden; min-height:200px; display:flex; justify-content:center; }
+  canvas#view { max-width:100%; height:auto; display:block; }
+  #status { color:var(--muted); font-size:0.9rem; margin-top:8px; }
+  #results { font-size:0.95rem; line-height:1.6; }
+  .note { color:var(--muted); font-size:0.8rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Person Detection App</h1>
+  <p class="sub">YOLO26n model trained on the practical-crow dataset. All processing happens in your browser; no images are uploaded anywhere.</p>
+
+  <div class="card">
+    <div class="controls">
+      <label class="btn">Upload image<input id="file" type="file" accept="image/*"></label>
+      <button id="camBtn" disabled>Start webcam</button>
+      <div class="slider">
+        <span>Confidence</span>
+        <input id="conf" type="range" min="0.05" max="0.95" step="0.05" value="0.5">
+        <span id="confVal">0.50</span>
+      </div>
+    </div>
+    <div id="status">Loading model...</div>
+  </div>
+
+  <div class="card">
+    <div id="stage"><canvas id="view" width="640" height="480"></canvas></div>
+  </div>
+
+  <div class="card">
+    <strong>Detections</strong>
+    <div id="results">None yet.</div>
+    <p class="note">Predictions are not guaranteed to be correct. This app was built for a university project and should not be used for security or identity verification.</p>
+  </div>
+</main>
+
+<script>
+// ===== SETTINGS: edit these to match your own model =====
+const MODEL_URL  = "model.onnx";            // exported ONNX file, placed next to this page
+const INPUT_SIZE = 96;                      // must equal the imgsz used when you exported (training used 96)
+const CLASS_NAMES = ["kofi", "sefa"]; // replace with your two class names, in order
+const NMS_IOU = 0.45;                       // only used if the model is not NMS-free
+// =========================================================
+
+const COLORS = ["#4cc9f0", "#f72585", "#b5e48c", "#ffd166"];
+const view = document.getElementById("view");
+const vctx = view.getContext("2d");
+const statusEl = document.getElementById("status");
+const resultsEl = document.getElementById("results");
+const confEl = document.getElementById("conf");
+const confVal = document.getElementById("confVal");
+const camBtn = document.getElementById("camBtn");
+const fileEl = document.getElementById("file");
+
+const work = document.createElement("canvas");
+work.width = work.height = INPUT_SIZE;
+const wctx = work.getContext("2d", { willReadFrequently: true });
+
+let session = null, stream = null, video = null, running = false, busy = false;
+let lastImage = null, lastDims = [];
+
+confEl.addEventListener("input", () => {
+  confVal.textContent = (+confEl.value).toFixed(2);
+  if (lastImage && !running) detectOnce(lastImage, lastImage.naturalWidth, lastImage.naturalHeight);
+});
+
+async function loadModel() {
+  try {
+    ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+    session = await ort.InferenceSession.create(MODEL_URL, { executionProviders: ["wasm"] });
+    statusEl.textContent = "Model loaded. Upload an image or start the webcam.";
+    camBtn.disabled = false;
+  } catch (e) {
+    statusEl.textContent = "Could not load " + MODEL_URL + ". Make sure the file is next to index.html and you are running a local server (see README). Details: " + e.message;
+    console.error(e);
+  }
+}
+
+function preprocess(source, sw, sh) {
+  const S = INPUT_SIZE;
+  const scale = Math.min(S / sw, S / sh);
+  const nw = Math.round(sw * scale), nh = Math.round(sh * scale);
+  const padX = (S - nw) / 2, padY = (S - nh) / 2;
+  wctx.fillStyle = "rgb(114,114,114)";
+  wctx.fillRect(0, 0, S, S);
+  wctx.drawImage(source, padX, padY, nw, nh);
+  const px = wctx.getImageData(0, 0, S, S).data;
+  const n = S * S;
+  const data = new Float32Array(3 * n);
+  for (let i = 0; i < n; i++) {
+    data[i] = px[i * 4] / 255;
+    data[n + i] = px[i * 4 + 1] / 255;
+    data[2 * n + i] = px[i * 4 + 2] / 255;
+  }
+  return { tensor: new ort.Tensor("float32", data, [1, 3, S, S]), scale, padX, padY };
+}
+
+function iou(a, b) {
+  const x1 = Math.max(a.x1, b.x1), y1 = Math.max(a.y1, b.y1);
+  const x2 = Math.min(a.x2, b.x2), y2 = Math.min(a.y2, b.y2);
+  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+  const ua = (a.x2 - a.x1) * (a.y2 - a.y1) + (b.x2 - b.x1) * (b.y2 - b.y1) - inter;
+  return ua <= 0 ? 0 : inter / ua;
+}
+
+function postprocess(output, thr, scale, padX, padY, sw, sh) {
+  const dims = output.dims, d = output.data;
+  let boxes = [];
+  if (dims.length === 3 && dims[2] === 6) {
+    // NMS-free export: [1, N, 6] = x1, y1, x2, y2, confidence, class
+    for (let i = 0; i < dims[1]; i++) {
+      const o = i * 6, conf = d[o + 4];
+      if (conf < thr) continue;
+      boxes.push({ x1: d[o], y1: d[o + 1], x2: d[o + 2], y2: d[o + 3], conf, cls: Math.round(d[o + 5]) });
+    }
+  } else {
+    // Classic export: [1, 4 + nc, N] (or transposed) = cx, cy, w, h, class scores
+    const channelsFirst = dims[1] < dims[2];
+    const C = channelsFirst ? dims[1] : dims[2];
+    const N = channelsFirst ? dims[2] : dims[1];
+    const get = (c, i) => channelsFirst ? d[c * N + i] : d[i * C + c];
+    for (let i = 0; i < N; i++) {
+      let best = 0, cls = 0;
+      for (let c = 4; c < C; c++) { const s = get(c, i); if (s > best) { best = s; cls = c - 4; } }
+      if (best < thr) continue;
+      const cx = get(0, i), cy = get(1, i), w = get(2, i), h = get(3, i);
+      boxes.push({ x1: cx - w / 2, y1: cy - h / 2, x2: cx + w / 2, y2: cy + h / 2, conf: best, cls });
+    }
+    boxes.sort((a, b) => b.conf - a.conf);
+    const keep = [];
+    for (const b of boxes) if (keep.every(k => k.cls !== b.cls || iou(k, b) < NMS_IOU)) keep.push(b);
+    boxes = keep;
+  }
+  // map from model input space back to original image space
+  return boxes.map(b => ({
+    cls: b.cls, conf: b.conf,
+    x1: Math.max(0, (b.x1 - padX) / scale), y1: Math.max(0, (b.y1 - padY) / scale),
+    x2: Math.min(sw, (b.x2 - padX) / scale), y2: Math.min(sh, (b.y2 - padY) / scale)
+  }));
+}
+
+async function infer(source, sw, sh) {
+  const thr = +confEl.value;
+  const { tensor, scale, padX, padY } = preprocess(source, sw, sh);
+  const out = await session.run({ [session.inputNames[0]]: tensor });
+  const o = out[session.outputNames[0]];
+  lastDims = Array.from(o.dims);
+  return postprocess(o, thr, scale, padX, padY, sw, sh);
+}
+
+function draw(source, sw, sh, dets) {
+  view.width = sw; view.height = sh;
+  vctx.drawImage(source, 0, 0, sw, sh);
+  const lw = Math.max(2, Math.round(sw / 300));
+  vctx.lineWidth = lw;
+  vctx.font = "bold " + Math.max(14, Math.round(sw / 40)) + "px Arial";
+  for (const d of dets) {
+    const color = COLORS[d.cls % COLORS.length];
+    const label = (CLASS_NAMES[d.cls] || ("class " + d.cls)) + " " + (d.conf * 100).toFixed(0) + "%";
+    vctx.strokeStyle = color;
+    vctx.strokeRect(d.x1, d.y1, d.x2 - d.x1, d.y2 - d.y1);
+    const tw = vctx.measureText(label).width + 8, th = Math.max(20, Math.round(sw / 32));
+    vctx.fillStyle = color;
+    vctx.fillRect(d.x1, Math.max(0, d.y1 - th), tw, th);
+    vctx.fillStyle = "#001018";
+    vctx.fillText(label, d.x1 + 4, Math.max(th - 6, d.y1 - 6));
+  }
+  resultsEl.textContent = dets.length
+    ? dets.map(d => (CLASS_NAMES[d.cls] || "class " + d.cls) + ": " + (d.conf * 100).toFixed(1) + "% confidence").join("  |  ")
+    : "No detections above the confidence threshold.";
+}
+
+async function detectOnce(img, sw, sh) {
+  const t0 = performance.now();
+  try {
+    const dets = await infer(img, sw, sh);
+    draw(img, sw, sh, dets);
+    statusEl.textContent = "Done in " + (performance.now() - t0).toFixed(0) + " ms. Output shape: [" + lastDims + "]";
+  } catch (e) {
+    statusEl.textContent = "Inference error: " + e.message;
+    console.error(e);
+  }
+}
+
+fileEl.addEventListener("change", e => {
+  const f = e.target.files[0];
+  if (!f || !session) return;
+  if (running) stopCam();
+  const img = new Image();
+  img.onload = () => { lastImage = img; detectOnce(img, img.naturalWidth, img.naturalHeight); };
+  img.src = URL.createObjectURL(f);
+});
+
+async function startCam() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });
+  } catch (e) {
+    statusEl.textContent = "Camera access was denied or is unavailable: " + e.message;
+    return;
+  }
+  video = document.createElement("video");
+  video.srcObject = stream; video.playsInline = true; await video.play();
+  running = true; camBtn.textContent = "Stop webcam"; camBtn.classList.add("stop");
+  loop();
+}
+function stopCam() {
+  running = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; camBtn.textContent = "Start webcam"; camBtn.classList.remove("stop");
+  statusEl.textContent = "Webcam stopped.";
+}
+async function loop() {
+  if (!running) return;
+  if (!busy && video.videoWidth) {
+    busy = true;
+    const t0 = performance.now();
+    try {
+      const sw = video.videoWidth, sh = video.videoHeight;
+      const dets = await infer(video, sw, sh);
+      draw(video, sw, sh, dets);
+      statusEl.textContent = "Live: " + (1000 / (performance.now() - t0)).toFixed(1) + " FPS. Output shape: [" + lastDims + "]";
+    } catch (e) { statusEl.textContent = "Inference error: " + e.message; console.error(e); }
+    busy = false;
+  }
+  requestAnimationFrame(loop);
+}
+camBtn.addEventListener("click", () => running ? stopCam() : startCam());
+
+loadModel();
+</script>
+</body>
+</html>
